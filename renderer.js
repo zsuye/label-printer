@@ -62,6 +62,7 @@ async function saveLabel(e, showMessage = true) {
         currentLabel.tips = document.getElementById('tips').value;
         currentLabel.extraFields = getExtraFields();
         currentLabel.cornerTag = document.getElementById('cornerTag').value;
+        currentLabel.barcode = document.getElementById('barcode').value.replace(/\D/g, '');
         currentLabel.isBulkFood = document.getElementById('isBulkFood').checked;
         currentLabel.operator = document.getElementById('operator').value;
         currentLabel.operatorPhone = document.getElementById('operatorPhone').value;
@@ -378,6 +379,7 @@ function fillForm(label) {
     document.getElementById('allergen').value = label.allergen || '';
     document.getElementById('tips').value = label.tips || '';
     document.getElementById('cornerTag').value = label.cornerTag || '';
+    document.getElementById('barcode').value = label.barcode || '';
     
     // 【新增】填充散装食品模式和字段
     const isBulkFood = label.isBulkFood || false;
@@ -816,6 +818,13 @@ function formatDate(date) {
     return `${year}年${month}月${day}日`;
 }
 
+// 预览中的条形码占位（实际条形码由 PDF 生成）
+function renderBarcodePlaceholder(barcode) {
+    return `<div style="width:30px;min-width:30px;border:1px solid #333;background:repeating-linear-gradient(90deg,#000 0 2px,#fff 2px 4px);display:flex;align-items:center;justify-content:center;">
+              <span style="writing-mode:vertical-rl;transform:rotate(180deg);background:#fff;padding:2px 1px;font-size:9px;letter-spacing:1px;">${barcode}</span>
+            </div>`;
+}
+
 // 生成预览HTML - 改进版，支持自适应布局
 function generatePreviewHTML(labelData, settings) {
     let html = '';
@@ -942,9 +951,19 @@ function generatePreviewHTML(labelData, settings) {
         html += '</div>';
         // 营养成分表（仅预包装食品）
         if (!isBulkFood && labelData.nutritionImage) {
-            html += `<div style="margin-top:8px;height:33%;max-height:33%;overflow:hidden;display:flex;align-items:center;justify-content:center;">
-                       <img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;">
-                     </div>`;
+            const hasBarcode = labelData.barcode && labelData.barcode.trim();
+            if (hasBarcode) {
+                html += `<div style="margin-top:8px;height:33%;max-height:33%;overflow:hidden;display:flex;gap:4px;">
+                           <div style="flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;">
+                             <img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;">
+                           </div>
+                           ${renderBarcodePlaceholder(labelData.barcode)}
+                         </div>`;
+            } else {
+                html += `<div style="margin-top:8px;height:33%;max-height:33%;overflow:hidden;display:flex;align-items:center;justify-content:center;">
+                           <img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;">
+                         </div>`;
+            }
         }
     } else {
         // 中等和大纸张：传统布局
@@ -963,14 +982,29 @@ function generatePreviewHTML(labelData, settings) {
         }
         // 营养成分表（仅预包装食品）
         if (!isBulkFood && labelData.nutritionImage) {
+            const hasBarcode = labelData.barcode && labelData.barcode.trim();
             if (isMediumPaper) {
-                html += `<div style="margin-top:8px;height:25%;max-height:25%;overflow:hidden;">
-                           <img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;">
-                         </div>`;
+                if (hasBarcode) {
+                    html += `<div style="margin-top:8px;height:25%;max-height:25%;overflow:hidden;display:flex;gap:4px;">
+                               <div style="flex:1;overflow:hidden;"><img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;"></div>
+                               ${renderBarcodePlaceholder(labelData.barcode)}
+                             </div>`;
+                } else {
+                    html += `<div style="margin-top:8px;height:25%;max-height:25%;overflow:hidden;">
+                               <img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;">
+                             </div>`;
+                }
             } else {
-                html += `<div style="margin-top:10px;">
-                           <img src="${labelData.nutritionImage}" style="max-width:100%;">
-                         </div>`;
+                if (hasBarcode) {
+                    html += `<div style="margin-top:10px;display:flex;gap:4px;align-items:stretch;">
+                               <div style="flex:1;"><img src="${labelData.nutritionImage}" style="max-width:100%;"></div>
+                               ${renderBarcodePlaceholder(labelData.barcode)}
+                             </div>`;
+                } else {
+                    html += `<div style="margin-top:10px;">
+                               <img src="${labelData.nutritionImage}" style="max-width:100%;">
+                             </div>`;
+                }
             }
         }
     }
@@ -1092,7 +1126,7 @@ function setupFormChangeListeners() {
         'productName', 'ingredients', 'standardNo', 'licenseNo',
         'netContent', 'boxSpec', 'origin', 'usage', 'manufacturer',
         'phone', 'address', 'allergen', 'tips', 'shelfLifeType',
-        'normalDays', 'frozenDays'
+        'normalDays', 'frozenDays', 'barcode'
     ];
     
     mainInputs.forEach(inputId => {

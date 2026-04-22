@@ -142,7 +142,13 @@
     <input type="text" id="cornerTag" placeholder="如：12盒" maxlength="5">
     <small style="color: #666;">最多5个字，显示在右上角</small>
 </div>
-                        
+
+                        <div class="form-group">
+                            <label>条形码（可选）</label>
+                            <input type="text" id="barcode" placeholder="如：6901234567890" inputmode="numeric" pattern="[0-9]*" maxlength="20">
+                            <small style="color: #666;">仅数字，竖向显示在营养成分表右侧</small>
+                        </div>
+
                         <div class="form-group">
                             <label>营养成分表（上传图片）</label>
                             <input type="file" id="nutritionImage" accept="image/*">

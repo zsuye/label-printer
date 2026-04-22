@@ -3,7 +3,41 @@ const path = require('path');
 const fs = require('fs');
 const PDFDocument = require('pdfkit');
 const Store = require('electron-store');
-const store = new Store();
+
+const DATA_FILE_NAME = '标签软件数据';
+
+function resolveDataDir() {
+  // electron-builder portable build: 实际 .exe 所在目录（而非自解压的 temp 目录）
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    return process.env.PORTABLE_EXECUTABLE_DIR;
+  }
+  // 其它打包形式：.exe 所在目录
+  if (app.isPackaged) {
+    return path.dirname(app.getPath('exe'));
+  }
+  // 开发模式：项目根目录
+  return __dirname;
+}
+
+const dataDir = resolveDataDir();
+const dataFilePath = path.join(dataDir, DATA_FILE_NAME + '.json');
+
+// 首次运行：若同目录下不存在数据文件，则尝试从 Windows 默认路径迁移（electron-store 旧数据）
+if (!fs.existsSync(dataFilePath)) {
+  try {
+    const legacyPath = path.join(app.getPath('userData'), 'config.json');
+    if (fs.existsSync(legacyPath)) {
+      fs.copyFileSync(legacyPath, dataFilePath);
+    }
+  } catch (e) {
+    console.error('迁移旧数据失败:', e);
+  }
+}
+
+const store = new Store({
+  cwd: dataDir,
+  name: DATA_FILE_NAME
+});
 let mainWindow;
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -319,49 +353,63 @@ ipcMain.handle('generate-pdf', async (event, labelData, settings) => {
       }
     }
   }
-  if (!isBulkFood && labelData.nutritionImage) {
-    try {
-      let imageY, imageHeight;
-      if (isSmallPaper) {
-        // 使用actualPaperHeight而非height，确保60x80mm营养成分表位置正确
-        const totalUsableHeight = actualPaperHeight - topMargin - bottomMargin;
-        imageHeight = totalUsableHeight * 0.4;
-        imageY = actualPaperHeight - bottomMargin - imageHeight;
-        if (imageHeight > 15) {
+  const hasBarcode = !isBulkFood && labelData.barcode && String(labelData.barcode).trim();
+  const barcodeColWidth = hasBarcode ? mmToPoints(10) : 0;
+  const barcodeGap = hasBarcode ? mmToPoints(1) : 0;
+  const nutritionImgWidth = contentWidth - barcodeColWidth - barcodeGap;
+
+  if (!isBulkFood && (labelData.nutritionImage || hasBarcode)) {
+    let imageY, imageHeight;
+    if (isSmallPaper) {
+      const totalUsableHeight = actualPaperHeight - topMargin - bottomMargin;
+      imageHeight = totalUsableHeight * 0.4;
+      imageY = actualPaperHeight - bottomMargin - imageHeight;
+    } else if (isMediumPaper) {
+      const totalUsableHeight = height - topMargin - bottomMargin;
+      imageHeight = totalUsableHeight * 0.3;
+      imageY = height - bottomMargin - imageHeight;
+    } else {
+      const remainingHeight = height - bottomMargin - currentY;
+      imageY = currentY + 5;
+      imageHeight = Math.min(remainingHeight - 5, contentWidth * 0.8);
+    }
+    const minUsableHeight = isSmallPaper ? 15 : 10;
+    if (imageHeight > minUsableHeight) {
+      if (labelData.nutritionImage) {
+        try {
           const imageBuffer = Buffer.from(labelData.nutritionImage.split(',')[1], 'base64');
           doc.image(imageBuffer, sideMargin, imageY, {
-            width: contentWidth,
-            height: imageHeight
-          });
-        }
-      } else if (isMediumPaper) {
-        const totalUsableHeight = height - topMargin - bottomMargin;
-        imageHeight = totalUsableHeight * 0.3;
-        imageY = height - bottomMargin - imageHeight;
-        if (imageHeight > 10) {
-          const imageBuffer = Buffer.from(labelData.nutritionImage.split(',')[1], 'base64');
-          doc.image(imageBuffer, sideMargin, imageY, {
-            width: contentWidth,
-            height: imageHeight
-          });
-        }
-      } else {
-        const remainingHeight = height - bottomMargin - currentY;
-        imageY = currentY + 5;
-        imageHeight = Math.min(remainingHeight - 5, contentWidth * 0.8);
-        if (imageHeight > 10) {
-          const imageBuffer = Buffer.from(labelData.nutritionImage.split(',')[1], 'base64');
-          doc.image(imageBuffer, sideMargin, imageY, {
-            width: contentWidth,
-            height: imageHeight,
-            fit: [contentWidth, imageHeight],
+            fit: [nutritionImgWidth, imageHeight],
             align: 'center',
             valign: 'center'
           });
+        } catch (e) {
+          console.error('Failed to add nutrition image:', e);
         }
       }
-    } catch (e) {
-      console.error('Failed to add nutrition image:', e);
+      if (hasBarcode) {
+        try {
+          const bwipjs = require('bwip-js');
+          const bcPng = await bwipjs.toBuffer({
+            bcid: 'ean13',
+            text: String(labelData.barcode).trim(),
+            scale: 3,
+            height: 10,
+            includetext: true,
+            textxalign: 'center',
+            textsize: 8,
+            rotate: 'R'
+          });
+          const barcodeX = sideMargin + nutritionImgWidth + barcodeGap;
+          doc.image(bcPng, barcodeX, imageY, {
+            fit: [barcodeColWidth, imageHeight],
+            align: 'center',
+            valign: 'center'
+          });
+        } catch (e) {
+          console.error('Failed to draw barcode:', e);
+        }
+      }
     }
   }
   doc.end();
