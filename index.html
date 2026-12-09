@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; font-src 'self'">
     <title>标签打印器</title>
     <link rel="stylesheet" href="style.css">
 </head>
@@ -17,6 +18,15 @@
                     <button id="importBtn" class="btn">导入</button>
                     <button id="exportBtn" class="btn">导出</button>
                 </div>
+            </div>
+            <div class="storage-tools">
+                <div class="storage-actions">
+                    <button id="historyBtn" class="btn">修改记录</button>
+                    <button id="trashBtn" class="btn">回收站</button>
+                    <button id="backupBtn" class="btn">本机备份</button>
+                </div>
+                <div class="sync-line"><span id="syncStatus" role="status">正在读取本机数据…</span><button id="syncBtn" class="btn btn-small">同步</button></div>
+                <small id="storageError" role="alert"></small>
             </div>
             <div class="search-box">
                 <input type="text" id="searchInput" placeholder="搜索标签名称或品名...">
@@ -74,6 +84,7 @@
                                 <option value="normalWithCold">常温保存，开封后冷藏</option>
                                 <option value="normalWithFrozen">常温保存，开封后冷冻</option>
                                 <option value="frozen">仅冷冻保存</option>
+                                <option value="cold">仅冷藏保存</option>
                                 <option value="dual">常温/冷冻双重保存</option>
                             </select>
                             <div id="shelfLifeInputs" class="shelf-life-inputs">
@@ -216,6 +227,7 @@
                         
                         <div class="print-actions">
                             <button id="previewBtn" class="btn">预览</button>
+                            <button id="exportImageBtn" class="btn">导出为图片</button>
                             <button id="printBtn" class="btn btn-primary">打印</button>
                         </div>
                     </div>
@@ -233,7 +245,39 @@
 
     <!-- 输入记忆下拉菜单 -->
     <div id="suggestionList" class="suggestion-list" style="display:none;"></div>
-    
+
+    <!-- 生产日期确认弹窗 -->
+    <div id="dateConfirmModal" class="modal-overlay" style="display:none;">
+        <div class="modal-dialog">
+            <div class="modal-header">
+                <h3 id="dateConfirmTitle">请确认生产日期</h3>
+            </div>
+            <div class="modal-body">
+                <p class="modal-tip">打印前请仔细核对日期，避免标签作废。</p>
+                <div class="form-group">
+                    <label id="dateConfirmLabel">生产日期</label>
+                    <input type="date" id="dateConfirmInput">
+                </div>
+                <div class="modal-date-formatted">
+                    格式化显示：<strong id="dateConfirmFormatted"></strong>
+                </div>
+                <div class="modal-copies-info">
+                    打印份数：<strong id="dateConfirmCopies"></strong> 份
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button type="button" id="dateConfirmCancel" class="btn">取消</button>
+                <button type="button" id="dateConfirmOk" class="btn btn-primary">确认并打印</button>
+            </div>
+        </div>
+    </div>
+
+    <dialog id="historyDialog">
+        <header><h3 id="historyTitle"></h3><button id="closeHistory" class="btn">关闭</button></header>
+        <input type="search" id="historySearch" placeholder="搜索名称、电脑或操作">
+        <div id="historyRows"></div>
+    </dialog>
     <script src="renderer.js"></script>
+    <script src="storage-ui.js"></script>
 </body>
 </html>

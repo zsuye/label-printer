@@ -1,0 +1,19 @@
+[Unit]
+Description=Label Printer shared storage
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/label-printer/service.py
+DynamicUser=yes
+StateDirectory=label-printer
+WorkingDirectory=/var/lib/label-printer
+EnvironmentFile=/etc/label-printer.env
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

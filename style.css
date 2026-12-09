@@ -524,3 +524,93 @@ body {
     border-color: #28a745 !important;
     transition: border-color 0.3s ease;
 }
+
+/* 生产日期确认弹窗 */
+.modal-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 20000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.modal-dialog {
+    background: white;
+    border-radius: 6px;
+    width: 380px;
+    max-width: 92vw;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+    overflow: hidden;
+}
+
+.modal-header {
+    padding: 16px 20px;
+    border-bottom: 1px solid #eee;
+}
+
+.modal-header h3 {
+    margin: 0;
+    font-size: 16px;
+}
+
+.modal-body {
+    padding: 16px 20px;
+}
+
+.modal-tip {
+    color: #c0392b;
+    font-size: 13px;
+    margin-bottom: 12px;
+}
+
+.modal-body .form-group {
+    margin-bottom: 12px;
+}
+
+.modal-body input[type="date"] {
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    font-size: 16px;
+}
+
+.modal-date-formatted,
+.modal-copies-info {
+    font-size: 14px;
+    color: #333;
+    margin-top: 8px;
+}
+
+.modal-date-formatted strong {
+    color: #007bff;
+    font-size: 16px;
+}
+
+.modal-actions {
+    padding: 12px 20px 16px;
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    border-top: 1px solid #eee;
+    background: #fafafa;
+}
+.storage-tools { padding: 10px 16px 0; }
+.storage-actions, .sync-line, #historyDialog header, .history-actions { display: flex; align-items: center; gap: 6px; }
+.storage-actions .btn { padding: 5px 9px; }
+.sync-line { margin-top: 8px; justify-content: space-between; font-size: 12px; color: #475467; }
+#storageError { color: #953e21; overflow-wrap: anywhere; }
+#historyDialog { margin: auto; border: 0; border-radius: 8px; width: min(680px, 90vw); padding: 20px; max-height: 80vh; }
+#historyDialog::backdrop { background: #17212f66; }
+#historyDialog header { justify-content: space-between; }
+#historySearch { width: 100%; padding: 8px; margin: 12px 0; }
+#historyRows { overflow-y: auto; max-height: 55vh; }
+.history-entry { padding: 10px 2px; border-top: 1px solid #ddd; }
+.history-entry small { display: block; margin: 4px 0 7px; color: #536170; }
+.history-entry pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; background: #f4f6f8; }
+.history-entry img { max-width: 100%; max-height: 220px; object-fit: contain; }

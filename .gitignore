@@ -128,3 +128,6 @@ dist
 .yarn/build-state.yml
 .yarn/install-state.gz
 .pnp.*
+
+# 本机打包时使用的集团共享服务连接凭据
+/cloud-access.json

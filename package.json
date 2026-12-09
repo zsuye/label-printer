@@ -1,6 +1,6 @@
 {
   "name": "label-printer",
-  "version": "1.4.0",
+  "version": "1.8.0",
   "description": "食品标签打印器",
   "main": "main.js",
   "scripts": {
@@ -16,9 +16,10 @@
   },
   "dependencies": {
     "bwip-js": "^4.10.0",
-    "electron-store": "^8.1.0",
     "pdf-to-printer": "^5.6.0",
-    "pdfkit": "^0.14.0"
+    "pdfjs-dist": "^4.2.67",
+    "pdfkit": "^0.14.0",
+    "atomically": "^1.7.0"
   },
   "build": {
     "appId": "com.yourcompany.labelprinter",
@@ -43,6 +44,16 @@
     "linux": {
       "target": "AppImage",
       "icon": "assets/icon.png"
-    }
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer.js",
+      "shared-store.js",
+      "storage-ui.js",
+      "index.html",
+      "style.css",
+      "cloud-access.json"
+    ]
   }
 }

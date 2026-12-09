@@ -3,36 +3,86 @@ let labels = [];
 let currentLabel = null;
 let inputHistory = {};
 let currentPdfPath = null;
+let selectLabelRequestId = 0;
 
-// 防抖函数，避免频繁保存
-function debounce(func, wait) {
-    let timeout;
-    return function executedFunction(...args) {
-        const later = () => {
-            clearTimeout(timeout);
-            func(...args);
-        };
-        clearTimeout(timeout);
-        timeout = setTimeout(later, wait);
-    };
+const versions = new WeakMap();
+let dirty = false;
+let formTimer;
+let writing = Promise.resolve();
+let writesPending = 0;
+let generation = -1;
+
+function formChanged() {
+    if (!currentLabel) return;
+    dirty = true;
+    onFormDataChange();
+    clearTimeout(formTimer);
+    formTimer = setTimeout(() => flushForm().catch(reportError), 500);
 }
 
-// 自动保存函数，带防抖
-const autoSave = debounce(async () => {
-    if (currentLabel) {
-        // 添加视觉反馈
-        const inputs = document.querySelectorAll('input, textarea, select');
-        inputs.forEach(input => input.classList.add('auto-saving'));
-        
-        await saveLabel(null, false);
-        console.log('自动保存完成');
-        
-        // 移除视觉反馈
-        setTimeout(() => {
-            inputs.forEach(input => input.classList.remove('auto-saving'));
-        }, 500);
+function reportError(error) {
+    const status = document.getElementById('storageError');
+    status.textContent = '操作失败：' + (error.message || error);
+}
+
+async function flushForm() {
+    clearTimeout(formTimer);
+    if (!dirty || !currentLabel) return writing;
+    const target = currentLabel;
+    applyFormDataToLabel(target);
+    dirty = false;
+    try {
+        await saveLabelsToStorage(target);
+        renderLabelList();
+    } catch (error) {
+        if (currentLabel === target) dirty = true;
+        throw error;
     }
-}, 1000);
+}
+
+function escapeText(value) {
+    return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[char]);
+}
+
+function getFormData() {
+    const formData = {
+        labelName: document.getElementById('labelName').value,
+        productName: document.getElementById('productName').value,
+        ingredients: document.getElementById('ingredients').value,
+        standardNo: document.getElementById('standardNo').value,
+        licenseNo: document.getElementById('licenseNo').value,
+        shelfLifeType: document.getElementById('shelfLifeType').value,
+        normalDays: document.getElementById('normalDays').value,
+        frozenDays: document.getElementById('frozenDays').value,
+        netContent: document.getElementById('netContent').value,
+        boxSpec: document.getElementById('boxSpec').value,
+        origin: document.getElementById('origin').value,
+        usage: document.getElementById('usage').value,
+        manufacturer: document.getElementById('manufacturer').value,
+        phone: document.getElementById('phone').value,
+        address: document.getElementById('address').value,
+        allergen: document.getElementById('allergen').value,
+        tips: document.getElementById('tips').value,
+        extraFields: getExtraFields(),
+        cornerTag: document.getElementById('cornerTag').value,
+        barcode: document.getElementById('barcode').value.replace(/\D/g, ''),
+        isBulkFood: document.getElementById('isBulkFood').checked,
+        operator: document.getElementById('operator').value,
+        operatorPhone: document.getElementById('operatorPhone').value
+    };
+    
+    formData.shelfLife = generateShelfLifeText(formData);
+    formData.storageCondition = generateStorageCondition(formData);
+    return formData;
+}
+
+function applyFormDataToLabel(label, formData = getFormData()) {
+    if (!label) return null;
+    Object.assign(label, formData);
+    return label;
+}
 
 // 保存标签 - 修复版
 async function saveLabel(e, showMessage = true) {
@@ -43,38 +93,12 @@ async function saveLabel(e, showMessage = true) {
     if (!currentLabel) return;
     
     try {
-        currentLabel.labelName = document.getElementById('labelName').value;
-        currentLabel.productName = document.getElementById('productName').value;
-        currentLabel.ingredients = document.getElementById('ingredients').value;
-        currentLabel.standardNo = document.getElementById('standardNo').value;
-        currentLabel.licenseNo = document.getElementById('licenseNo').value;
-        currentLabel.shelfLifeType = document.getElementById('shelfLifeType').value;
-        currentLabel.normalDays = document.getElementById('normalDays').value;
-        currentLabel.frozenDays = document.getElementById('frozenDays').value;
-        currentLabel.netContent = document.getElementById('netContent').value;
-        currentLabel.boxSpec = document.getElementById('boxSpec').value;
-        currentLabel.origin = document.getElementById('origin').value;
-        currentLabel.usage = document.getElementById('usage').value;
-        currentLabel.manufacturer = document.getElementById('manufacturer').value;
-        currentLabel.phone = document.getElementById('phone').value;
-        currentLabel.address = document.getElementById('address').value;
-        currentLabel.allergen = document.getElementById('allergen').value;
-        currentLabel.tips = document.getElementById('tips').value;
-        currentLabel.extraFields = getExtraFields();
-        currentLabel.cornerTag = document.getElementById('cornerTag').value;
-        currentLabel.barcode = document.getElementById('barcode').value.replace(/\D/g, '');
-        currentLabel.isBulkFood = document.getElementById('isBulkFood').checked;
-        currentLabel.operator = document.getElementById('operator').value;
-        currentLabel.operatorPhone = document.getElementById('operatorPhone').value;
-        currentLabel.shelfLife = generateShelfLifeText(currentLabel);
-        currentLabel.storageCondition = generateStorageCondition(currentLabel);
-        
-        await saveLabelsToStorage();
+        await flushForm();
         renderLabelList();
         await saveInputHistory();
         
         if (showMessage) {
-            showSuccessMessage('标签保存成功！');
+            showSuccessMessage('标签已保存到本机');
         }
     } catch (error) {
         console.error('保存标签时出错:', error);
@@ -171,6 +195,7 @@ function setupEventListeners() {
     
     // 预览和打印
     document.getElementById('previewBtn').addEventListener('click', previewLabel);
+    document.getElementById('exportImageBtn').addEventListener('click', exportLabelImage);
     document.getElementById('printBtn').addEventListener('click', printLabel);
     
     // 生产日期变化时更新保质期至
@@ -235,12 +260,19 @@ function setupEventListeners() {
 // 确保DOM加载完成后初始化 - 重要！
 document.addEventListener('DOMContentLoaded', async () => {
     await loadLabels();
-    await loadPrinters();
+    await loadPrinters().catch(reportError);
     await loadInputHistory(); // 改为await确保加载完成
     
     // 先设置基础事件监听
     setupEventListeners();
     setupFormChangeListeners();
+    const form = document.getElementById('labelForm');
+    form.addEventListener('input', formChanged);
+    form.addEventListener('change', formChanged);
+    document.getElementById('extraFields').addEventListener('click', event => {
+        if (event.target.matches('button')) removeExtraField(event.target);
+    });
+    setupSharedControls();
     
     // 然后设置输入记忆（延迟一下确保DOM完全就绪）
     setTimeout(() => {
@@ -291,7 +323,26 @@ window.debugInputs = checkInputStatus;
 
 // 加载标签列表
 async function loadLabels() {
-    labels = await window.electronAPI.getAllLabels() || [];
+    const rows = await window.electronAPI.getAllLabels();
+    if (writesPending) return;
+    const old = new Map(labels.map(label => [label.id, label]));
+    const active = currentLabel;
+    labels = rows.map(({ value, version }) => {
+        const previous = old.get(value.id);
+        if (previous && (versions.get(previous) === version || (previous === active && dirty))) return previous;
+        versions.set(value, version);
+        return value;
+    });
+    if (active) {
+        const updated = labels.find(label => label.id === active.id);
+        if (!updated && dirty) labels.push(active);
+        else if (!updated) closeEditor();
+        else if (updated !== active) {
+            currentLabel = updated;
+            fillForm(updated);
+            onFormDataChange();
+        }
+    }
     renderLabelList();
 }
 
@@ -323,8 +374,8 @@ function renderLabelList() {
         }
         
         item.innerHTML = `
-    <div class="label-item-name">${label.labelName || label.productName || '未命名标签'}</div>
-    <div class="label-item-info">${label.productName || ''} | ${label.netContent || ''}</div>
+    <div class="label-item-name">${escapeText(label.labelName || label.productName || '未命名标签')}</div>
+    <div class="label-item-info">${escapeText(label.productName)} | ${escapeText(label.netContent)}</div>
 `;
         
         item.addEventListener('click', () => selectLabel(label));
@@ -333,8 +384,16 @@ function renderLabelList() {
 }
 
 // 选择标签
-function selectLabel(label) {
-    currentLabel = label;
+async function selectLabel(label) {
+    const requestId = ++selectLabelRequestId;
+    if (currentLabel && currentLabel.id !== label.id && document.getElementById('editorView').style.display !== 'none') {
+        await flushForm();
+        if (requestId !== selectLabelRequestId) return;
+        renderLabelList();
+    }
+    
+    const selectedLabel = labels.find(l => l.id === label.id) || label;
+    currentLabel = selectedLabel;
     
     // 清空之前的PDF路径，确保切换标签后重新生成PDF
     currentPdfPath = null;
@@ -342,7 +401,7 @@ function selectLabel(label) {
     // 更新列表选中状态
     document.querySelectorAll('.label-item').forEach(item => {
         item.classList.remove('active');
-        if (item.dataset.id === label.id) {
+        if (item.dataset.id === selectedLabel.id) {
             item.classList.add('active');
         }
     });
@@ -352,10 +411,10 @@ function selectLabel(label) {
     document.getElementById('editorView').style.display = 'flex';
     
     // 填充表单
-    fillForm(label);
+    fillForm(selectedLabel);
     
     // 加载该标签的打印设置
-    loadLabelSettings(label.id);
+    await loadLabelSettings(selectedLabel.id);
     
     // 清空预览区域，提示用户需要重新预览
     document.getElementById('previewContent').innerHTML = '<p>标签已切换，点击预览按钮查看新标签效果</p>';
@@ -364,6 +423,11 @@ function selectLabel(label) {
 
 // 填充表单
 function fillForm(label) {
+    const nutritionInput = document.getElementById('nutritionImage');
+    if (nutritionInput) {
+        nutritionInput.value = '';
+    }
+    
     document.getElementById('labelName').value = label.labelName || '';
     document.getElementById('productName').value = label.productName || '';
     document.getElementById('ingredients').value = label.ingredients || '';
@@ -400,17 +464,13 @@ function fillForm(label) {
     document.getElementById('shelfLifeType').value = label.shelfLifeType || 'normal';
     updateShelfLifeInputs();
     
-    if (label.normalDays) {
-        document.getElementById('normalDays').value = label.normalDays;
-    }
-    if (label.frozenDays) {
-        document.getElementById('frozenDays').value = label.frozenDays;
-    }
+    document.getElementById('normalDays').value = label.normalDays || '';
+    document.getElementById('frozenDays').value = label.frozenDays || '';
     
     // 营养成分表图片
     if (label.nutritionImage) {
         const preview = document.getElementById('nutritionPreview');
-        preview.innerHTML = `<img src="${label.nutritionImage}" alt="营养成分表">`;
+        preview.innerHTML = `<img src="${escapeText(label.nutritionImage)}" alt="营养成分表">`;
     } else {
         document.getElementById('nutritionPreview').innerHTML = '';
     }
@@ -428,9 +488,9 @@ function renderExtraFields(fields) {
         const div = document.createElement('div');
         div.className = 'extra-field';
         div.innerHTML = `
-            <input type="text" placeholder="字段名称" value="${field.label || ''}" data-field="label">
-            <input type="text" placeholder="字段值" value="${field.value || ''}" data-field="value">
-            <button type="button" class="btn btn-small" onclick="removeExtraField(${index})">删除</button>
+            <input type="text" placeholder="字段名称" value="${escapeText(field.label)}" data-field="label">
+            <input type="text" placeholder="字段值" value="${escapeText(field.value)}" data-field="value">
+            <button type="button" class="btn btn-small">删除</button>
         `;
         container.appendChild(div);
     });
@@ -444,7 +504,7 @@ function addExtraField() {
     div.innerHTML = `
         <input type="text" placeholder="字段名称" data-field="label">
         <input type="text" placeholder="字段值" data-field="value">
-        <button type="button" class="btn btn-small" onclick="removeExtraField(this)">删除</button>
+        <button type="button" class="btn btn-small">删除</button>
     `;
     container.appendChild(div);
 }
@@ -456,6 +516,7 @@ function removeExtraField(indexOrElement) {
     } else {
         indexOrElement.parentElement.remove();
     }
+    formChanged();
 }
 
 // 获取额外字段数据
@@ -490,6 +551,11 @@ function updateShelfLifeInputs() {
             frozenDays.style.display = 'block';
             frozenDays.placeholder = '冷冻天数';
             break;
+        case 'cold':
+            normalDays.style.display = 'block';
+            frozenDays.style.display = 'none';
+            normalDays.placeholder = '冷藏天数';
+            break;
         default:
             normalDays.style.display = 'block';
             frozenDays.style.display = 'none';
@@ -500,32 +566,58 @@ function updateShelfLifeInputs() {
 // 处理图片上传
 function handleImageUpload(e) {
     const file = e.target.files[0];
+    const targetLabelId = currentLabel && currentLabel.id;
     if (!file) return;
+    if (!targetLabelId) {
+        e.target.value = '';
+        return;
+    }
+    const formDataSnapshot = getFormData();
     
     const reader = new FileReader();
-    reader.onload = (event) => {
-        const preview = document.getElementById('nutritionPreview');
-        preview.innerHTML = `<img src="${event.target.result}" alt="营养成分表">`;
-        
-        // 保存到当前标签
-        if (currentLabel) {
-            currentLabel.nutritionImage = event.target.result;
+    reader.onload = async (event) => {
+        const label = labels.find(l => l.id === targetLabelId);
+        if (!label) {
+            e.target.value = '';
+            return;
         }
+        
+        if (currentLabel && currentLabel.id === targetLabelId) {
+            applyFormDataToLabel(label);
+        } else {
+            Object.assign(label, formDataSnapshot);
+        }
+        label.nutritionImage = event.target.result;
+        await saveLabelsToStorage(label);
+        
+        if (currentLabel && currentLabel.id === targetLabelId) {
+            currentPdfPath = null;
+            const preview = document.getElementById('nutritionPreview');
+            preview.innerHTML = `<img src="${escapeText(event.target.result)}" alt="营养成分表">`;
+            document.getElementById('previewContent').innerHTML = '<p>营养成分表已更新，点击预览按钮查看最新效果</p>';
+        }
+        
+        e.target.value = '';
+    };
+    reader.onerror = () => {
+        showSuccessMessage('营养成分表读取失败，请重新上传');
+        e.target.value = '';
     };
     reader.readAsDataURL(file);
 }
 
 // 创建新标签
-function createNewLabel() {
+async function createNewLabel() {
+    await flushForm();
     const label = {
-        id: Date.now().toString(),
-        productName: '新标签',
+        id: crypto.randomUUID(),
+        labelName: '新标签',
         productName: '',
         createdAt: new Date().toISOString()
     };
     
+    await saveLabelsToStorage(label);
     labels.push(label);
-    saveLabelsToStorage();
     renderLabelList();
     selectLabel(label);
 }
@@ -533,7 +625,8 @@ function createNewLabel() {
 
 
 // 复制当前标签
-function copyCurrentLabel() {
+async function copyCurrentLabel() {
+    await flushForm();
     if (!currentLabel) {
         showSuccessMessage('请先选择一个标签');
         return;
@@ -542,7 +635,7 @@ function copyCurrentLabel() {
     // 创建新标签，复制所有属性
     const newLabel = {
         ...currentLabel, // 复制所有属性
-        id: Date.now().toString(), // 新的唯一ID
+        id: crypto.randomUUID(), // 新的唯一ID
         labelName: `${currentLabel.labelName || currentLabel.productName} - 副本`, // 添加副本标识
         createdAt: new Date().toISOString()
     };
@@ -558,8 +651,8 @@ function copyCurrentLabel() {
     }
     
     // 添加到标签列表
+    await saveLabelsToStorage(newLabel);
     labels.push(newLabel);
-    saveLabelsToStorage();
     renderLabelList();
     
     // 选中新标签
@@ -588,6 +681,8 @@ function generateShelfLifeText(label) {
             return `${normal}天`;
         case 'frozen':
             return `${frozen}天`;
+        case 'cold':
+            return `${normal}天`;
         case 'dual':
             return `常温${normal}天，冷冻${frozen}天`;
         default:
@@ -606,6 +701,8 @@ function generateStorageCondition(label) {
             return '常温贮存，开封后需冷冻';
         case 'frozen':
             return '冷冻贮存（≤-18℃）';
+        case 'cold':
+            return '冷藏贮存（0~4℃）';
         case 'dual':
             return '常温贮存或冷冻贮存（≤-18℃）';
         default:
@@ -613,91 +710,35 @@ function generateStorageCondition(label) {
     }
 }
 
-let deletedLabel = null; // 存储最近删除的标签
-
-async function deleteCurrentLabel() {
-    if (!currentLabel) return;
-    
-    // 保存被删除的标签
-    deletedLabel = { ...currentLabel };
-    const labelName = currentLabel.labelName || currentLabel.productName;
-    
-    labels = labels.filter(l => l.id !== currentLabel.id);
-    saveLabelsToStorage();
-    
+function closeEditor() {
+    clearTimeout(formTimer);
+    dirty = false;
     currentLabel = null;
+    currentPdfPath = null;
     document.getElementById('welcomeView').style.display = 'flex';
     document.getElementById('editorView').style.display = 'none';
-    
+}
+
+async function deleteCurrentLabel() {
+    const target = currentLabel;
+    if (!target) return;
+    await flushForm();
+    await saveLabelsToStorage(target, 'delete');
+    labels = labels.filter(label => label !== target);
+    if (currentLabel === target) closeEditor();
     renderLabelList();
-    
-    // 显示可撤销的提示
-    showSuccessMessageWithUndo(`标签"${labelName}"已删除`, () => {
-        // 撤销删除
-        if (deletedLabel) {
-            labels.push(deletedLabel);
-            saveLabelsToStorage();
-            renderLabelList();
-            selectLabel(deletedLabel);
-            showSuccessMessage('已恢复删除的标签');
-            deletedLabel = null;
-        }
+    showSuccessMessage('标签已移入回收站');
+}
+
+function saveLabelsToStorage(label, kind = 'set') {
+    const snapshot = structuredClone(label);
+    writesPending++;
+    const save = writing.catch(() => {}).then(async () => {
+        const version = await window.electronAPI.writeLabel(snapshot, versions.get(label) || null, kind);
+        versions.set(label, version);
     });
-}
-
-// 带撤销的提示消息
-function showSuccessMessageWithUndo(message, undoCallback) {
-    const toast = document.createElement('div');
-    toast.style.cssText = `
-        position: fixed;
-        top: 20px;
-        right: 20px;
-        background: #28a745;
-        color: white;
-        padding: 10px 20px;
-        border-radius: 4px;
-        box-shadow: 0 2px 5px rgba(0,0,0,0.2);
-        z-index: 10000;
-        display: flex;
-        align-items: center;
-        gap: 15px;
-    `;
-    
-    toast.innerHTML = `
-        <span>${message}</span>
-        <button style="
-            background: rgba(255,255,255,0.2);
-            border: 1px solid white;
-            color: white;
-            padding: 4px 10px;
-            border-radius: 3px;
-            cursor: pointer;
-        ">撤销</button>
-    `;
-    
-    const undoBtn = toast.querySelector('button');
-    undoBtn.onclick = () => {
-        undoCallback();
-        document.body.removeChild(toast);
-    };
-    
-    document.body.appendChild(toast);
-    
-    setTimeout(() => {
-        if (document.body.contains(toast)) {
-            toast.style.animation = 'slideOut 0.3s ease';
-            setTimeout(() => {
-                if (document.body.contains(toast)) {
-                    document.body.removeChild(toast);
-                }
-            }, 300);
-        }
-    }, 5000);
-}
-
-// 保存标签到存储
-async function saveLabelsToStorage() {
-    await window.electronAPI.saveData('labels', labels);
+    writing = save.finally(() => { writesPending--; });
+    return writing;
 }
 
 // 加载打印机列表
@@ -720,22 +761,25 @@ async function loadPrinters() {
 // 加载标签设置
 async function loadLabelSettings(labelId) {
     const settings = await window.electronAPI.getData(`labelSettings_${labelId}`) || {};
+    if (!currentLabel || currentLabel.id !== labelId) return;
     
-    if (settings.paperSize) {
-        document.getElementById('paperSize').value = settings.paperSize;
-        if (settings.paperSize === 'custom') {
-            document.getElementById('customSizeInputs').style.display = 'flex';
-            document.getElementById('customWidth').value = settings.customWidth || '';
-            document.getElementById('customHeight').value = settings.customHeight || '';
-        }
+    const paperSize = settings.paperSize || '76x130mm';
+    document.getElementById('paperSize').value = paperSize;
+    if (paperSize === 'custom') {
+        document.getElementById('customSizeInputs').style.display = 'flex';
+        document.getElementById('customWidth').value = settings.customWidth || '';
+        document.getElementById('customHeight').value = settings.customHeight || '';
+    } else {
+        document.getElementById('customSizeInputs').style.display = 'none';
+        document.getElementById('customWidth').value = '';
+        document.getElementById('customHeight').value = '';
     }
     
-    if (settings.showProductNameOnTop !== undefined) {
-        document.getElementById('showProductNameOnTop').checked = settings.showProductNameOnTop;
-    }
+    document.getElementById('showProductNameOnTop').checked = settings.showProductNameOnTop === true;
     
     // 加载上次的生产日期
     const lastProductionDate = await window.electronAPI.getData('lastProductionDate');
+    if (!currentLabel || currentLabel.id !== labelId) return;
     if (lastProductionDate) {
         document.getElementById('productionDate').value = lastProductionDate;
     }
@@ -820,8 +864,8 @@ function formatDate(date) {
 
 // 预览中的条形码占位（实际条形码由 PDF 生成）
 function renderBarcodePlaceholder(barcode) {
-    return `<div style="width:30px;min-width:30px;border:1px solid #333;background:repeating-linear-gradient(90deg,#000 0 2px,#fff 2px 4px);display:flex;align-items:center;justify-content:center;">
-              <span style="writing-mode:vertical-rl;transform:rotate(180deg);background:#fff;padding:2px 1px;font-size:9px;letter-spacing:1px;">${barcode}</span>
+    return `<div style="width:40px;min-width:40px;border:1px solid #333;background:repeating-linear-gradient(90deg,#000 0 2px,#fff 2px 4px);display:flex;align-items:center;justify-content:center;">
+              <span style="writing-mode:vertical-rl;transform:rotate(180deg);background:#fff;padding:2px 1px;font-size:9px;letter-spacing:1px;">${escapeText(barcode)}</span>
             </div>`;
 }
 
@@ -870,7 +914,7 @@ function generatePreviewHTML(labelData, settings) {
                 word-wrap: break-word;
                 text-align: center;
                 z-index: 10;
-            ">${labelData.cornerTag}</div>
+            ">${escapeText(labelData.cornerTag)}</div>
         `;
     }
     if (isBulkFood) {
@@ -878,7 +922,7 @@ function generatePreviewHTML(labelData, settings) {
         html += `<div style="text-align:center;font-size:${titleSize};font-weight:bold;margin-bottom:10px;border-bottom:1px solid #333;padding-bottom:5px;">散装食品标签</div>`;
     } else if (settings.showProductNameOnTop && labelData.productName) {
         const titleSize = isSmallPaper || isMediumPaper ? '11px' : '16px';
-        html += `<div style="text-align:center;font-size:${titleSize};font-weight:bold;margin-bottom:8px;">${labelData.productName}</div>`;
+        html += `<div style="text-align:center;font-size:${titleSize};font-weight:bold;margin-bottom:8px;">${escapeText(labelData.productName)}</div>`;
     }
     let fields;
     if (isBulkFood) {
@@ -933,7 +977,7 @@ function generatePreviewHTML(labelData, settings) {
                 if (fullText) {
                     fullText += separator;
                 }
-                fullText += `<strong>${field.label}：</strong>${labelData[field.key]}`;
+                fullText += `<strong>${escapeText(field.label)}：</strong>${escapeText(labelData[field.key])}`;
             }
         }
         // 预包装食品显示额外字段
@@ -943,7 +987,7 @@ function generatePreviewHTML(labelData, settings) {
                     if (fullText) {
                         fullText += separator;
                     }
-                    fullText += `<strong>${field.label}：</strong>${field.value}`;
+                    fullText += `<strong>${escapeText(field.label)}：</strong>${escapeText(field.value)}`;
                 }
             }
         }
@@ -955,13 +999,13 @@ function generatePreviewHTML(labelData, settings) {
             if (hasBarcode) {
                 html += `<div style="margin-top:8px;height:33%;max-height:33%;overflow:hidden;display:flex;gap:4px;">
                            <div style="flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;">
-                             <img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;">
+                             <img src="${escapeText(labelData.nutritionImage)}" style="width:100%;height:100%;object-fit:contain;">
                            </div>
                            ${renderBarcodePlaceholder(labelData.barcode)}
                          </div>`;
             } else {
                 html += `<div style="margin-top:8px;height:33%;max-height:33%;overflow:hidden;display:flex;align-items:center;justify-content:center;">
-                           <img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;">
+                           <img src="${escapeText(labelData.nutritionImage)}" style="width:100%;height:100%;object-fit:contain;">
                          </div>`;
             }
         }
@@ -969,14 +1013,14 @@ function generatePreviewHTML(labelData, settings) {
         // 中等和大纸张：传统布局
         for (const field of fields) {
             if (labelData[field.key]) {
-                html += `<div style="margin-bottom:${isBulkFood ? '4px' : '2px'};"><strong>${field.label}：</strong>${labelData[field.key]}</div>`;
+                html += `<div style="margin-bottom:${isBulkFood ? '4px' : '2px'};"><strong>${escapeText(field.label)}：</strong>${escapeText(labelData[field.key])}</div>`;
             }
         }
         // 预包装食品显示额外字段
         if (!isBulkFood && labelData.extraFields && labelData.extraFields.length > 0) {
             labelData.extraFields.forEach(field => {
                 if (field.label && field.value) {
-                    html += `<div><strong>${field.label}：</strong>${field.value}</div>`;
+                    html += `<div><strong>${escapeText(field.label)}：</strong>${escapeText(field.value)}</div>`;
                 }
             });
         }
@@ -986,23 +1030,23 @@ function generatePreviewHTML(labelData, settings) {
             if (isMediumPaper) {
                 if (hasBarcode) {
                     html += `<div style="margin-top:8px;height:25%;max-height:25%;overflow:hidden;display:flex;gap:4px;">
-                               <div style="flex:1;overflow:hidden;"><img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;"></div>
+                               <div style="flex:1;overflow:hidden;"><img src="${escapeText(labelData.nutritionImage)}" style="width:100%;height:100%;object-fit:contain;"></div>
                                ${renderBarcodePlaceholder(labelData.barcode)}
                              </div>`;
                 } else {
                     html += `<div style="margin-top:8px;height:25%;max-height:25%;overflow:hidden;">
-                               <img src="${labelData.nutritionImage}" style="width:100%;height:100%;object-fit:contain;">
+                               <img src="${escapeText(labelData.nutritionImage)}" style="width:100%;height:100%;object-fit:contain;">
                              </div>`;
                 }
             } else {
                 if (hasBarcode) {
                     html += `<div style="margin-top:10px;display:flex;gap:4px;align-items:stretch;">
-                               <div style="flex:1;"><img src="${labelData.nutritionImage}" style="max-width:100%;"></div>
+                               <div style="flex:1;"><img src="${escapeText(labelData.nutritionImage)}" style="max-width:100%;"></div>
                                ${renderBarcodePlaceholder(labelData.barcode)}
                              </div>`;
                 } else {
                     html += `<div style="margin-top:10px;">
-                               <img src="${labelData.nutritionImage}" style="max-width:100%;">
+                               <img src="${escapeText(labelData.nutritionImage)}" style="max-width:100%;">
                              </div>`;
                 }
             }
@@ -1041,17 +1085,29 @@ function updatePreviewAreaStyle(settings) {
         previewContent.className = 'preview-content';
     }
 }
+
+function buildExportImageFileName(label) {
+    return (label.labelName || label.productName || '标签图片')
+        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim() || '标签图片';
+}
+
 // 预览标签 - 更新版
-async function previewLabel() {
+async function previewLabel(options = {}) {
     if (!currentLabel) {
         showSuccessMessage('请先选择一个标签');
-        return;
+        return false;
     }
+    const updatePreview = options.updatePreview !== false;
+    const cachePdf = options.cachePdf !== false;
+    await flushForm();
+    
     const productionDate = document.getElementById('productionDate').value;
     if (!productionDate) {
         const isBulkFood = currentLabel.isBulkFood || false;
         showSuccessMessage(isBulkFood ? '请输入分装日期' : '请输入生产日期');
-        return;
+        return false;
     }
     // 保存设置
     await saveLabelSettings();
@@ -1098,15 +1154,24 @@ async function previewLabel() {
         customWidth: document.getElementById('customWidth').value,
         customHeight: document.getElementById('customHeight').value,
         showProductNameOnTop: document.getElementById('showProductNameOnTop').checked,
-        isBulkFood: isBulkFood // 传递模式标识
+        isBulkFood: isBulkFood, // 传递模式标识
+        hideExportImageFields: options.hideExportImageFields === true
     };
-    // 更新预览区域样式
-    updatePreviewAreaStyle(settings);
+    if (updatePreview) {
+        // 更新预览区域样式
+        updatePreviewAreaStyle(settings);
+    }
     // 生成PDF
-    currentPdfPath = await window.electronAPI.generatePDF(labelData, settings);
-    // 显示预览内容
-    const previewContent = document.getElementById('previewContent');
-    previewContent.innerHTML = generatePreviewHTML(labelData, settings);
+    const generatedPdfPath = await window.electronAPI.generatePDF(labelData, settings);
+    if (cachePdf) {
+        currentPdfPath = generatedPdfPath;
+    }
+    if (updatePreview) {
+        // 显示预览内容
+        const previewContent = document.getElementById('previewContent');
+        previewContent.innerHTML = generatePreviewHTML(labelData, settings);
+    }
+    return generatedPdfPath;
 }
 
 // 可选：也可以在表单发生变化时清空PDF缓存
@@ -1141,27 +1206,155 @@ function setupFormChangeListeners() {
     document.getElementById('productionDate').addEventListener('change', onFormDataChange);
 }
 
+// 显示生产日期确认弹窗，返回确认后的日期(YYYY-MM-DD)，取消则返回 null
+function confirmProductionDate(initialDate, copies) {
+    return new Promise((resolve) => {
+        const modal = document.getElementById('dateConfirmModal');
+        const input = document.getElementById('dateConfirmInput');
+        const formatted = document.getElementById('dateConfirmFormatted');
+        const copiesEl = document.getElementById('dateConfirmCopies');
+        const titleEl = document.getElementById('dateConfirmTitle');
+        const labelEl = document.getElementById('dateConfirmLabel');
+        const okBtn = document.getElementById('dateConfirmOk');
+        const cancelBtn = document.getElementById('dateConfirmCancel');
+
+        // 散装食品+有经营者时，主输入框含义为"分装日期"
+        const isBulkFood = currentLabel && currentLabel.isBulkFood;
+        const hasOperator = isBulkFood && currentLabel.operator && currentLabel.operator.trim() !== '';
+        const dateName = hasOperator ? '分装日期' : '生产日期';
+        titleEl.textContent = `请确认${dateName}`;
+        labelEl.textContent = dateName;
+
+        input.value = initialDate;
+        copiesEl.textContent = copies;
+        const updateFormatted = () => {
+            if (input.value) {
+                formatted.textContent = formatDate(new Date(input.value));
+            } else {
+                formatted.textContent = '(未填写)';
+            }
+        };
+        updateFormatted();
+
+        const cleanup = () => {
+            modal.style.display = 'none';
+            input.removeEventListener('input', updateFormatted);
+            okBtn.removeEventListener('click', onOk);
+            cancelBtn.removeEventListener('click', onCancel);
+            modal.removeEventListener('click', onOverlayClick);
+            document.removeEventListener('keydown', onKey);
+        };
+        const onOk = () => {
+            const v = input.value;
+            if (!v) {
+                showSuccessMessage(`请输入${dateName}`);
+                return;
+            }
+            cleanup();
+            resolve(v);
+        };
+        const onCancel = () => {
+            cleanup();
+            resolve(null);
+        };
+        const onOverlayClick = (e) => {
+            if (e.target === modal) onCancel();
+        };
+        const onKey = (e) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                onCancel();
+            } else if (e.key === 'Enter' && document.activeElement !== cancelBtn) {
+                e.preventDefault();
+                onOk();
+            }
+        };
+
+        input.addEventListener('input', updateFormatted);
+        okBtn.addEventListener('click', onOk);
+        cancelBtn.addEventListener('click', onCancel);
+        modal.addEventListener('click', onOverlayClick);
+        document.addEventListener('keydown', onKey);
+
+        modal.style.display = 'flex';
+        setTimeout(() => okBtn.focus(), 0);
+    });
+}
+
+// 导出当前标签为JPG图片：先生成打印PDF，再从PDF渲染图片
+async function exportLabelImage() {
+    if (!currentLabel) {
+        showSuccessMessage('请先选择一个标签');
+        return;
+    }
+
+    const exportBtn = document.getElementById('exportImageBtn');
+    const originalText = exportBtn.textContent;
+
+    try {
+        exportBtn.disabled = true;
+        exportBtn.textContent = '导出中...';
+
+        const exportPdfPath = await previewLabel({
+            hideExportImageFields: true,
+            updatePreview: false,
+            cachePdf: false
+        });
+        if (!exportPdfPath) {
+            return;
+        }
+
+        const result = await window.electronAPI.exportLabelImage(
+            exportPdfPath,
+            buildExportImageFileName(currentLabel)
+        );
+
+        if (result.success) {
+            showSuccessMessage('图片导出成功！');
+        } else if (!result.canceled) {
+            showSuccessMessage(`图片导出失败：${result.error || '未知错误'}`);
+        }
+    } catch (error) {
+        console.error('导出图片出错:', error);
+        showSuccessMessage('图片导出过程中出现错误，请重试');
+    } finally {
+        exportBtn.disabled = false;
+        exportBtn.textContent = originalText;
+        hideSuggestions();
+    }
+}
+
 // 打印标签
 async function printLabel() {
     if (!currentLabel) {
         showSuccessMessage('请先选择一个标签');
         return;
     }
-    
+
     const productionDate = document.getElementById('productionDate').value;
     if (!productionDate) {
         showSuccessMessage('请输入生产日期');
         return;
     }
-    
+
     const printer = document.getElementById('printerSelect').value;
     if (!printer) {
         showSuccessMessage('请选择打印机');
         return;
     }
-    
+
     const copies = parseInt(document.getElementById('printCopies').value) || 1;
-    
+
+    // 打印前确认生产日期
+    const confirmedDate = await confirmProductionDate(productionDate, copies);
+    if (!confirmedDate) {
+        return;
+    }
+    if (confirmedDate !== productionDate) {
+        document.getElementById('productionDate').value = confirmedDate;
+        document.getElementById('productionDate').dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
     try {
         // 禁用打印按钮，防止重复点击
         const printBtn = document.getElementById('printBtn');
@@ -1170,7 +1363,10 @@ async function printLabel() {
         
         // 强制重新生成PDF，确保打印的是当前标签
         // 移除 if (!currentPdfPath) 的判断，每次都重新生成
-        await previewLabel();
+        const previewReady = await previewLabel();
+        if (!previewReady) {
+            return;
+        }
         
         // 打印
         const result = await window.electronAPI.printPDF(currentPdfPath, printer, copies);
@@ -1201,16 +1397,17 @@ async function printLabel() {
 
 // 导入标签
 async function importLabels() {
+    await flushForm();
     const imported = await window.electronAPI.importLabels();
     if (imported) {
-        labels = imported;
-        renderLabelList();
+        await loadLabels();
         showSuccessMessage('导入成功！');
     }
 }
 
 // 导出标签
 async function exportLabels() {
+    await flushForm();
     const success = await window.electronAPI.exportLabels();
     if (success) {
         showSuccessMessage('导出成功！');
@@ -1234,10 +1431,7 @@ function setupInputMemory() {
             // 更新输入历史
             updateInputHistory(e.target.id, e.target.value);
             
-            // 自动保存
-            if (currentLabel) {
-                autoSave();
-            }
+
             
             // 处理建议列表
             hideTimeout = setTimeout(() => {

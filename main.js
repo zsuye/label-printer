@@ -1,8 +1,9 @@
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { pathToFileURL } = require('url');
 const PDFDocument = require('pdfkit');
-const Store = require('electron-store');
+const { SharedStore } = require('./shared-store');
 
 const DATA_FILE_NAME = '标签软件数据';
 
@@ -22,22 +23,236 @@ function resolveDataDir() {
 const dataDir = resolveDataDir();
 const dataFilePath = path.join(dataDir, DATA_FILE_NAME + '.json');
 
-// 首次运行：若同目录下不存在数据文件，则尝试从 Windows 默认路径迁移（electron-store 旧数据）
-if (!fs.existsSync(dataFilePath)) {
-  try {
-    const legacyPath = path.join(app.getPath('userData'), 'config.json');
-    if (fs.existsSync(legacyPath)) {
-      fs.copyFileSync(legacyPath, dataFilePath);
+function sanitizeFileName(name) {
+  const cleaned = String(name || '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || '标签图片';
+}
+
+function buildPdfRenderHtml(pdfPath, resultChannel) {
+  const pdfJsUrl = pathToFileURL(path.join(__dirname, 'node_modules', 'pdfjs-dist', 'build', 'pdf.mjs')).href;
+  const pdfWorkerUrl = pathToFileURL(path.join(__dirname, 'node_modules', 'pdfjs-dist', 'build', 'pdf.worker.mjs')).href;
+  const standardFontUrl = pathToFileURL(path.join(__dirname, 'node_modules', 'pdfjs-dist', 'standard_fonts')).href + '/';
+  const cMapUrl = pathToFileURL(path.join(__dirname, 'node_modules', 'pdfjs-dist', 'cmaps')).href + '/';
+
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #fff;
+      overflow: hidden;
     }
-  } catch (e) {
-    console.error('迁移旧数据失败:', e);
+    canvas {
+      display: block;
+      background: #fff;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="pdfCanvas"></canvas>
+  <script>
+    (async () => {
+      const { ipcRenderer } = require('electron');
+      const fs = require('fs');
+      const pdfPath = ${JSON.stringify(pdfPath)};
+      const resultChannel = ${JSON.stringify(resultChannel)};
+      const pdfJsUrl = ${JSON.stringify(pdfJsUrl)};
+      const workerUrl = ${JSON.stringify(pdfWorkerUrl)};
+      const standardFontUrl = ${JSON.stringify(standardFontUrl)};
+      const cMapUrl = ${JSON.stringify(cMapUrl)};
+
+      try {
+        const pdfjsLib = await import(pdfJsUrl);
+        pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
+
+        const bytes = new Uint8Array(fs.readFileSync(pdfPath));
+        const pdf = await pdfjsLib.getDocument({
+          data: bytes,
+          standardFontDataUrl: standardFontUrl,
+          cMapUrl,
+          cMapPacked: true,
+          useSystemFonts: true
+        }).promise;
+        const page = await pdf.getPage(1);
+        const baseViewport = page.getViewport({ scale: 1 });
+        const targetDpi = 300;
+        const maxSide = 4096;
+        let scale = targetDpi / 72;
+        const longestSide = Math.max(baseViewport.width, baseViewport.height);
+        if (longestSide * scale > maxSide) {
+          scale = maxSide / longestSide;
+        }
+
+        const viewport = page.getViewport({ scale });
+        const canvas = document.getElementById('pdfCanvas');
+        canvas.width = Math.ceil(viewport.width);
+        canvas.height = Math.ceil(viewport.height);
+
+        const context = canvas.getContext('2d', { alpha: false });
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({
+          canvasContext: context,
+          viewport
+        }).promise;
+
+        const targetWidthUnits = 3;
+        const targetHeightUnits = 4; // 宽:高 = 3:4，即长:宽 = 4:3
+        const maxOutputSide = 4096;
+        const maxOutputUnit = Math.floor(maxOutputSide / Math.max(targetWidthUnits, targetHeightUnits));
+        let outputUnit = Math.max(
+          Math.ceil(canvas.width / targetWidthUnits),
+          Math.ceil(canvas.height / targetHeightUnits)
+        );
+        outputUnit = Math.max(1, Math.min(outputUnit, maxOutputUnit));
+        const outputWidth = outputUnit * targetWidthUnits;
+        const outputHeight = outputUnit * targetHeightUnits;
+
+        const exportCanvas = document.createElement('canvas');
+        exportCanvas.width = outputWidth;
+        exportCanvas.height = outputHeight;
+        const exportContext = exportCanvas.getContext('2d', { alpha: false });
+        exportContext.fillStyle = '#fff';
+        exportContext.fillRect(0, 0, outputWidth, outputHeight);
+
+        const drawScale = Math.min(1, outputWidth / canvas.width, outputHeight / canvas.height);
+        const drawWidth = canvas.width * drawScale;
+        const drawHeight = canvas.height * drawScale;
+        const drawX = (outputWidth - drawWidth) / 2;
+        const drawY = (outputHeight - drawHeight) / 2;
+        exportContext.drawImage(canvas, drawX, drawY, drawWidth, drawHeight);
+
+        ipcRenderer.send(resultChannel, {
+          success: true,
+          dataUrl: exportCanvas.toDataURL('image/jpeg', 0.95)
+        });
+      } catch (error) {
+        ipcRenderer.send(resultChannel, {
+          success: false,
+          error: error && (error.stack || error.message) ? (error.stack || error.message) : String(error)
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+async function renderPdfFirstPageToJpeg(pdfPath) {
+  const resultChannel = `pdf-render-result-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const tempHtmlPath = path.join(app.getPath('temp'), `label_pdf_render_${Date.now()}_${Math.random().toString(36).slice(2)}.html`);
+  let renderWindow = null;
+  let timeoutId = null;
+  let resultHandler = null;
+
+  const cleanup = () => {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+      timeoutId = null;
+    }
+    if (resultHandler) {
+      ipcMain.removeListener(resultChannel, resultHandler);
+      resultHandler = null;
+    }
+    if (renderWindow && !renderWindow.isDestroyed()) {
+      renderWindow.close();
+    }
+    try {
+      if (fs.existsSync(tempHtmlPath)) {
+        fs.unlinkSync(tempHtmlPath);
+      }
+    } catch (e) {
+      console.error('清理PDF渲染临时文件失败:', e);
+    }
+  };
+
+  try {
+    fs.writeFileSync(tempHtmlPath, buildPdfRenderHtml(pdfPath, resultChannel), 'utf8');
+
+    renderWindow = new BrowserWindow({
+      width: 1200,
+      height: 1600,
+      show: false,
+      webPreferences: {
+        nodeIntegration: true,
+        contextIsolation: false,
+        sandbox: false
+      }
+    });
+
+    const resultPromise = new Promise((resolve, reject) => {
+      resultHandler = (event, result) => {
+        if (!result || !result.success) {
+          reject(new Error(result?.error || 'PDF转图片失败'));
+          return;
+        }
+
+        const base64 = result.dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+        resolve(Buffer.from(base64, 'base64'));
+      };
+
+      ipcMain.once(resultChannel, resultHandler);
+
+      timeoutId = setTimeout(() => {
+        reject(new Error('PDF转图片超时'));
+      }, 30000);
+
+      renderWindow.webContents.once('render-process-gone', (event, details) => {
+        reject(new Error(`PDF转图片进程退出: ${details.reason}`));
+      });
+    });
+
+    await renderWindow.loadFile(tempHtmlPath);
+    const jpegBuffer = await resultPromise;
+    cleanup();
+    return jpegBuffer;
+  } catch (error) {
+    cleanup();
+    throw error;
   }
 }
 
-const store = new Store({
-  cwd: dataDir,
-  name: DATA_FILE_NAME
-});
+let shared;
+let syncTimer;
+let backupTimer;
+function scheduleBackup() {
+  clearTimeout(backupTimer);
+  backupTimer = setTimeout(() => {
+    try { shared.backup(); } catch (error) { shared.notice = '本机备份写入失败：' + error.message; }
+  }, 1200);
+}
+function scheduleSync() {
+  scheduleBackup();
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => shared.sync(), 700);
+}
+
+function initializeStorage() {
+  const profile = path.join(app.getPath('appData'), 'label-printer');
+  const configFile = path.join(__dirname, 'cloud-access.json');
+  const config = fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile)) : {};
+  shared = new SharedStore(path.join(profile, 'shared-data'), config);
+  const files = fs.existsSync(dataFilePath) ? [dataFilePath] :
+    [...new Set([app.getPath('userData'), profile].map(dir => path.join(dir, 'config.json')))];
+  for (const file of files) {
+    try {
+      shared.migrate(file);
+    } catch (error) {
+      shared.notice = '旧数据导入失败，可从「导入」重试：' + error.message;
+    }
+  }
+  scheduleBackup();
+  shared.sync();
+  setInterval(() => shared.sync(), 15000).unref();
+}
+
 let mainWindow;
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -51,13 +266,21 @@ function createWindow() {
   });
   mainWindow.loadFile('index.html');
 }
-app.whenReady().then(() => {
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else app.whenReady().then(() => {
+  initializeStorage();
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
     }
   });
+});
+app.on('before-quit', () => {
+  if (shared?.data.pending.length) {
+    try { shared.backup(); } catch (error) { console.error('写入备份失败', error); }
+  }
 });
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
@@ -68,22 +291,31 @@ ipcMain.handle('get-printers', async () => {
   const printers = await mainWindow.webContents.getPrintersAsync();
   return printers;
 });
-ipcMain.handle('save-data', (event, key, value) => {
-  store.set(key, value);
-  return true;
+ipcMain.handle('save-data', (_event, key, value, base, kind) => {
+  const id = shared.save(key, value, base, kind);
+  scheduleSync();
+  return id;
 });
-ipcMain.handle('get-data', (event, key) => {
-  return store.get(key);
+ipcMain.handle('get-data', (_event, key) => {
+  const head = shared.heads.get(key);
+  return head && { value: shared.value(head), version: head.id };
 });
-ipcMain.handle('delete-data', (event, key) => {
-  store.delete(key);
-  return true;
+ipcMain.handle('get-all-labels', () => shared.labels());
+ipcMain.handle('sync-status', () => shared.info());
+ipcMain.handle('sync-now', async () => { await shared.sync(); return shared.info(); });
+ipcMain.handle('list-history', (_event, trash) => shared.history(trash));
+ipcMain.handle('view-version', (_event, id) => shared.value(shared.find(id)));
+ipcMain.handle('restore-version', (_event, id, base) => {
+  shared.restore(id, base);
+  scheduleSync();
 });
-ipcMain.handle('get-all-labels', () => {
-  return store.get('labels', []);
+ipcMain.handle('open-backup', async () => {
+  shared.backup();
+  const error = await shell.openPath(shared.dir);
+  if (error) throw new Error(error);
 });
 ipcMain.handle('export-labels', async () => {
-  const labels = store.get('labels', []);
+  const labels = shared.labels().map(record => record.value);
   const { filePath } = await dialog.showSaveDialog({
     defaultPath: `labels_${new Date().toISOString().split('T')[0]}.json`,
     filters: [{ name: 'JSON', extensions: ['json'] }]
@@ -100,10 +332,9 @@ ipcMain.handle('import-labels', async () => {
     properties: ['openFile']
   });
   if (filePaths && filePaths.length > 0) {
-    const data = fs.readFileSync(filePaths[0], 'utf8');
-    const labels = JSON.parse(data);
-    store.set('labels', labels);
-    return labels;
+    shared.migrate(filePaths[0], '手动导入 · ' + require('os').hostname());
+    scheduleSync();
+    return true;
   }
   return null;
 });
@@ -259,6 +490,17 @@ ipcMain.handle('generate-pdf', async (event, labelData, settings) => {
       { key: 'tips', label: '温馨提示' }
     ];
   }
+  if (settings.hideExportImageFields) {
+    const hiddenExportImageKeys = new Set([
+      'productionDate',
+      'productionDateBulk',
+      'expiryDate',
+      'packingDate',
+      'phone',
+      'operatorPhone'
+    ]);
+    fields = fields.filter(field => !hiddenExportImageKeys.has(field.key));
+  }
   doc.fontSize(baseFontSize);
   if (labelData.cornerTag) {
     const tagText = labelData.cornerTag;
@@ -354,7 +596,7 @@ ipcMain.handle('generate-pdf', async (event, labelData, settings) => {
     }
   }
   const hasBarcode = !isBulkFood && labelData.barcode && String(labelData.barcode).trim();
-  const barcodeColWidth = hasBarcode ? mmToPoints(10) : 0;
+  const barcodeColWidth = hasBarcode ? mmToPoints(14) : 0;
   const barcodeGap = hasBarcode ? mmToPoints(1) : 0;
   const nutritionImgWidth = contentWidth - barcodeColWidth - barcodeGap;
 
@@ -390,21 +632,38 @@ ipcMain.handle('generate-pdf', async (event, labelData, settings) => {
       if (hasBarcode) {
         try {
           const bwipjs = require('bwip-js');
+          // 按条码列的宽高比反推条高，使条码尽量铺满整列且保持比例不失真：
+          // rotate=R 后长边固定380px（scale=4 的 EAN-13 宽度），
+          // 短边 ≈ 条高(mm) * (scale*72/25.4) + 27px（人读数字及留白）
+          const pxPerMM = 4 * 72 / 25.4;
+          const targetShortSide = 380 * barcodeColWidth / imageHeight;
+          const barHeight = Math.max(10, Math.min(25, (targetShortSide - 27) / pxPerMM));
           const bcPng = await bwipjs.toBuffer({
             bcid: 'ean13',
             text: String(labelData.barcode).trim(),
-            scale: 3,
-            height: 10,
+            scale: 4,
+            height: barHeight,
             includetext: true,
             textxalign: 'center',
             textsize: 8,
             rotate: 'R'
           });
-          const barcodeX = sideMargin + nutritionImgWidth + barcodeGap;
-          doc.image(bcPng, barcodeX, imageY, {
-            fit: [barcodeColWidth, imageHeight],
-            align: 'center',
-            valign: 'center'
+          // 读取 PNG 实际像素，等比 contain 到条码列内并居中（源图比例已接近目标框，基本铺满）
+          const pxW = bcPng.readUInt32BE(16);
+          const pxH = bcPng.readUInt32BE(20);
+          const sourceAspect = pxH / pxW;
+          let renderW = barcodeColWidth;
+          let renderH = renderW * sourceAspect;
+          if (renderH > imageHeight) {
+            renderH = imageHeight;
+            renderW = renderH / sourceAspect;
+          }
+          const barcodeX = sideMargin + nutritionImgWidth + barcodeGap
+                         + (barcodeColWidth - renderW) / 2;
+          const barcodeY = imageY + (imageHeight - renderH) / 2;
+          doc.image(bcPng, barcodeX, barcodeY, {
+            width: renderW,
+            height: renderH
           });
         } catch (e) {
           console.error('Failed to draw barcode:', e);
@@ -451,4 +710,36 @@ ipcMain.handle('print-pdf', async (event, pdfPath, printerName, copies) => {
 ipcMain.handle('preview-pdf', async (event, pdfPath) => {
   shell.openPath(pdfPath);
   return true;
+});
+
+ipcMain.handle('export-label-image', async (event, pdfPath, defaultFileName) => {
+  try {
+    const sourceWindow = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    if (!sourceWindow || sourceWindow.isDestroyed()) {
+      return { success: false, error: '窗口不可用' };
+    }
+    if (!pdfPath || !fs.existsSync(pdfPath)) {
+      return { success: false, error: 'PDF文件不存在，请先重新预览' };
+    }
+
+    const safeDefaultName = sanitizeFileName(defaultFileName);
+    const { canceled, filePath } = await dialog.showSaveDialog(sourceWindow, {
+      defaultPath: `${safeDefaultName}.jpg`,
+      filters: [
+        { name: 'JPG 图片', extensions: ['jpg', 'jpeg'] }
+      ]
+    });
+
+    if (canceled || !filePath) {
+      return { success: false, canceled: true };
+    }
+
+    const outputPath = /\.(jpe?g)$/i.test(filePath) ? filePath : `${filePath}.jpg`;
+    const jpegBuffer = await renderPdfFirstPageToJpeg(pdfPath);
+    fs.writeFileSync(outputPath, jpegBuffer);
+    return { success: true, filePath: outputPath };
+  } catch (error) {
+    console.error('Export label image error:', error);
+    return { success: false, error: error.message };
+  }
 });
